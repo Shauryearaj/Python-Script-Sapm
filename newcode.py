@@ -3,6 +3,7 @@ import pandas as pd
 import yfinance as yf
 from scipy.optimize import minimize as sc_minimize
 import plotly.graph_objects as go
+import matplotlib.pyplot as plt
 import datetime as dt
 import statsmodels.api as sm
 
@@ -16,8 +17,8 @@ END_DATE = dt.datetime(2025, 3, 31)
 
 # Optimized stock selection with SECTOR DIVERSIFICATION
 # Each stock from a DIFFERENT sector for maximum diversification
-# IT Services, NBFC/Finance, FMCG, Pharmaceuticals, Diversified Conglomerate
-STOCKS = ['INFY.NS', 'MUTHOOTFIN.NS', 'ITC.NS', 'SUNPHARMA.NS', 'RELIANCE.NS']
+# Power, Pharmaceuticals, NBFC/Finance, Automobile, IT Services
+STOCKS = ['ADANIPOWER.NS', 'SUNPHARMA.NS', 'MUTHOOTFIN.NS', 'TATAMOTORS.NS', 'WIPRO.NS']
 INDEX = '^NSEI'
 INTL = 'NVDA'
 USDINR = 'INR=X'
@@ -90,25 +91,57 @@ def portfolio_performance(weights, mean_returns, cov_matrix):
     port_std = np.sqrt(np.dot(weights.T, np.dot(cov_matrix, weights))) * np.sqrt(252)
     return port_ret, port_std
 
-def negative_sharpe(weights, mean_returns, cov_matrix, rf_annual):
-    p_ret, p_std = portfolio_performance(weights, mean_returns, cov_matrix)
-    return -((p_ret - rf_annual) / p_std)
+def negative_sharpe(weights, mean_returns, cov_matrix, rf_annual, l2_reg=0.0):
+    """Negative Sharpe ratio with optional L2 regularization on weights.
 
-def max_sharpe(mean_returns, cov_matrix, rf_annual, allow_short=False):
+    l2_reg: coefficient for penalty term sum(weights^2). Encourages spread when > 0.
+    """
+    p_ret, p_std = portfolio_performance(weights, mean_returns, cov_matrix)
+    # Avoid division by zero
+    if p_std == 0:
+        sharpe = 0.0
+    else:
+        sharpe = (p_ret - rf_annual) / p_std
+    reg = l2_reg * np.sum(np.square(weights))
+    return -(sharpe) + reg
+
+def max_sharpe(mean_returns, cov_matrix, rf_annual, allow_short=False, max_weight=1.0, l2_reg=0.0):
+    """Find the max Sharpe ratio portfolio.
+
+    Parameters:
+    - allow_short: if True, allow weights in [-1,1]
+    - max_weight: cap on each asset weight (use 1.0 for no cap)
+    - l2_reg: coefficient for L2 penalty on weights to encourage diversification
+    """
     num_assets = len(mean_returns)
-    bounds = tuple(((-1, 1) if allow_short else (0, 1)) for _ in range(num_assets))
+    if allow_short:
+        bounds = tuple(((-1, 1)) for _ in range(num_assets))
+    else:
+        # Ensure max_weight is at least 1/num_assets to permit feasible allocations
+        if max_weight * num_assets < 1 - 1e-12:
+            raise ValueError(f"max_weight too small to allow sum-to-1 across {num_assets} assets")
+        bounds = tuple(((0, max_weight)) for _ in range(num_assets))
     constraints = ({'type': 'eq', 'fun': lambda x: np.sum(x) - 1},)
     init = num_assets * [1.0 / num_assets]
 
-    result = sc_minimize(negative_sharpe, init, args=(mean_returns, cov_matrix, rf_annual),
+    result = sc_minimize(negative_sharpe, init, args=(mean_returns, cov_matrix, rf_annual, l2_reg),
                          method='SLSQP', bounds=bounds, constraints=constraints)
     if not result.success:
         raise RuntimeError(f"Max Sharpe optimization failed: {result.message}")
     return result
 
-def min_variance(mean_returns, cov_matrix, allow_short=False):
+def min_variance(mean_returns, cov_matrix, allow_short=False, max_weight=1.0):
+    """Minimize portfolio variance with optional per-asset cap.
+
+    max_weight: cap on each asset weight (1.0 for no cap)
+    """
     num_assets = len(mean_returns)
-    bounds = tuple(((-1, 1) if allow_short else (0, 1)) for _ in range(num_assets))
+    if allow_short:
+        bounds = tuple(((-1, 1)) for _ in range(num_assets))
+    else:
+        if max_weight * num_assets < 1 - 1e-12:
+            raise ValueError(f"max_weight too small to allow sum-to-1 across {num_assets} assets")
+        bounds = tuple(((0, max_weight)) for _ in range(num_assets))
     constraints = ({'type': 'eq', 'fun': lambda x: np.sum(x) - 1},)
     init = num_assets * [1.0 / num_assets]
     result = sc_minimize(lambda w: np.sqrt(np.dot(w.T, np.dot(cov_matrix, w))), init,
@@ -117,12 +150,20 @@ def min_variance(mean_returns, cov_matrix, allow_short=False):
         raise RuntimeError(f"Min variance optimization failed: {result.message}")
     return result
 
-def efficient_frontier_points(mean_returns, cov_matrix, points=100, allow_short=False):
+def efficient_frontier_points(mean_returns, cov_matrix, points=100, allow_short=False, max_weight=1.0):
+    """Compute points on the efficient frontier with optional per-asset cap.
+
+    max_weight: cap on each asset (1.0 for no cap)
+    """
     mu_daily = mean_returns
     min_r, max_r = mu_daily.min(), mu_daily.max()
     target_returns_daily = np.linspace(min_r, max_r, points)
     frontier = []
-    bounds = tuple(((-1, 1) if allow_short else (0, 1)) for _ in range(len(mean_returns)))
+    # bounds consistent with cap and shorting
+    if allow_short:
+        bounds = tuple(((-1, 1)) for _ in range(len(mean_returns)))
+    else:
+        bounds = tuple(((0, max_weight)) for _ in range(len(mean_returns)))
 
     for r in target_returns_daily:
         constraints = (
@@ -136,10 +177,137 @@ def efficient_frontier_points(mean_returns, cov_matrix, points=100, allow_short=
             frontier.append((opt.fun * np.sqrt(252), r * 252))
     return frontier
 
+
+def efficient_frontier_points_daily(mean_returns, cov_matrix, points=100, allow_short=False):
+    """Compute efficient frontier points returning daily std and daily returns.
+
+    Returns two arrays: optimal_risks (daily std dev) and target_returns (daily mean returns)
+    """
+    mu_daily = mean_returns
+    min_r, max_r = mu_daily.min(), mu_daily.max()
+    target_returns_daily = np.linspace(min_r, max_r, points)
+    optimal_risks = []
+
+    # bounds (no shorting assumed)
+    if allow_short:
+        bounds = tuple(((-1, 1)) for _ in range(len(mean_returns)))
+    else:
+        bounds = tuple(((0, 1)) for _ in range(len(mean_returns)))
+
+    for r in target_returns_daily:
+        constraints = (
+            {'type': 'eq', 'fun': lambda x: np.sum(x) - 1},
+            {'type': 'eq', 'fun': lambda x, mu=mu_daily, targ=r: np.dot(x, mu) - targ}
+        )
+        init = len(mean_returns) * [1.0 / len(mean_returns)]
+        opt = sc_minimize(lambda w: np.sqrt(np.dot(w.T, np.dot(cov_matrix, w))),
+                          init, method='SLSQP', bounds=bounds, constraints=constraints)
+        if opt.success:
+            # opt.fun is the daily std dev
+            optimal_risks.append(opt.fun)
+        else:
+            optimal_risks.append(np.nan)
+
+    return np.array(optimal_risks), np.array(target_returns_daily)
+
+
+def efficient_frontier_solutions(mean_returns, cov_matrix, points=100, allow_short=False):
+    """Compute efficient frontier solutions and return list of solution dicts.
+
+    Each entry is either None (optimization failed) or a dict with keys:
+    - weights: numpy array of daily weights
+    - std_annual: annualized std dev
+    - ret_annual: annualized return
+    - opt: the raw optimization result
+    """
+    mu_daily = mean_returns
+    min_r, max_r = mu_daily.min(), mu_daily.max()
+    target_returns_daily = np.linspace(min_r, max_r, points)
+    solutions = []
+
+    # bounds (no shorting assumed)
+    if allow_short:
+        bounds = tuple(((-1, 1)) for _ in range(len(mean_returns)))
+    else:
+        bounds = tuple(((0, 1)) for _ in range(len(mean_returns)))
+
+    for r in target_returns_daily:
+        constraints = (
+            {'type': 'eq', 'fun': lambda x: np.sum(x) - 1},
+            {'type': 'eq', 'fun': lambda x, mu=mu_daily, targ=r: np.dot(x, mu) - targ}
+        )
+        init = len(mean_returns) * [1.0 / len(mean_returns)]
+        opt = sc_minimize(lambda w: np.sqrt(np.dot(w.T, np.dot(cov_matrix, w))),
+                          init, method='SLSQP', bounds=bounds, constraints=constraints)
+        if opt.success:
+            std_annual = opt.fun * np.sqrt(252)
+            ret_annual = r * 252
+            solutions.append({'weights': opt.x, 'std_annual': std_annual, 'ret_annual': ret_annual, 'opt': opt})
+        else:
+            solutions.append(None)
+    return solutions
+
+
+def plot_frontier_matplotlib(optimal_risks, target_returns, all_portfolios_df, tangency_portfolio, stock_returns, avg_daily_return_stocks, daily_risk_free_rate, stock_tickers, title, filename):
+    """Plot efficient frontier using matplotlib with Monte Carlo scatter and tangency marker.
+
+    optimal_risks: array of daily std devs (x)
+    target_returns: array of daily returns (y)
+    all_portfolios_df: DataFrame with columns ['Return','Risk','Sharpe', <tickers...>] using daily returns
+    tangency_portfolio: Series or dict containing 'Risk' and 'Return' keys (daily)
+    stock_returns: DataFrame of individual stock daily returns
+    avg_daily_return_stocks: Series of mean daily returns
+    stock_tickers: list of tickers
+    """
+    plt.figure(figsize=(12, 8))
+
+    # Plot the smooth efficient frontier curve (x=optimal_risks, y=target_returns)
+    plt.plot(optimal_risks, target_returns, linestyle='-', color='blue', linewidth=3, label='Efficient Frontier Curve')
+
+    # Monte Carlo scatter
+    plt.scatter(all_portfolios_df['Risk'], all_portfolios_df['Return'], c=all_portfolios_df['Sharpe'], cmap='viridis', s=10, alpha=0.3, label='Random Portfolios')
+    plt.colorbar(label='Sharpe Ratio')
+
+    # Tangency portfolio
+    # If tangency_portfolio is a SimpleResult-like object with .x, compute its risk/return
+    if hasattr(tangency_portfolio, 'x'):
+        w = np.array(tangency_portfolio.x)
+        tang_ret = np.dot(w, avg_daily_return_stocks)
+        tang_risk = np.sqrt(np.dot(w.T, np.dot(stock_returns.cov().values, w)))
+    else:
+        tang_risk = tangency_portfolio['Risk']
+        tang_ret = tangency_portfolio['Return']
+
+    plt.scatter(tang_risk, tang_ret, c='red', marker='*', s=300, label='Tangency Portfolio', zorder=5)
+
+    # Risk-free point
+    plt.scatter(0, daily_risk_free_rate, c='green', marker='o', s=200, label='Risk-Free Rate', zorder=5)
+
+    # Individual stocks
+    plt.scatter(stock_returns.std(), avg_daily_return_stocks, marker='X', color='orange', s=150, label='Individual Stocks', zorder=5)
+    for i, txt in enumerate(stock_tickers):
+        plt.annotate(txt.replace('.NS',''), (stock_returns.std().iloc[i], avg_daily_return_stocks.iloc[i]), xytext=(5,0), textcoords='offset points')
+
+    plt.title(title, fontsize=16)
+    plt.xlabel('Volatility (Daily Std Dev)', fontsize=12)
+    plt.ylabel('Expected Daily Return', fontsize=12)
+    plt.legend(loc='upper left', fontsize=12)
+    plt.grid(True, linestyle='--', alpha=0.6)
+    plt.savefig(filename, bbox_inches='tight')
+    print(f"Saved matplotlib efficient frontier to {filename}")
+
 def save_allocations(result, assets, filename):
+    """Save allocations to CSV and return a DataFrame.
+
+    The CSV is written using 4 decimal places by default to make allocations
+    readable. The returned DataFrame retains numeric values for further
+    programmatic use.
+    """
     alloc = pd.DataFrame(result.x, index=assets, columns=['Allocation'])
     alloc['Allocation (%)'] = alloc['Allocation'] * 100
-    alloc.to_csv(filename)
+    # Write CSV with 4 decimal places for easier reading (percent column will
+    # also be formatted to 4 decimals). Keep numeric values in the DataFrame.
+    alloc.to_csv(filename, float_format='%.4f')
     return alloc
 
 # -------------------------------
@@ -346,12 +514,57 @@ if __name__ == '__main__':
     assets_domestic = STOCKS.copy()
     cov_dom = returns_domestic_only[assets_domestic].cov()
 
-    tangency_dom = max_sharpe(mean_hist_daily, cov_dom, rf, allow_short=False)
-    minvol_dom = min_variance(mean_hist_daily, cov_dom, allow_short=False)
-    eff_dom = efficient_frontier_points(mean_hist_daily, cov_dom, points=100, allow_short=False)
+    # --- Use Monte Carlo to find a diversified tangency portfolio, then build
+    # the efficient frontier by solving the "min variance subject to target
+    # return" problem (classic Markowitz). This mirrors the sample code.
 
-    save_allocations(tangency_dom, assets_domestic, 'tangency_alloc_domestic.csv')
-    save_allocations(minvol_dom, assets_domestic, 'minvol_alloc_domestic.csv')
+    num_assets = len(assets_domestic)
+    monte_carlo_count = 50000  # increased to 50k as requested
+    results = np.zeros((3, monte_carlo_count))
+    weights_record = []
+
+    print(f"Running Monte Carlo ({monte_carlo_count} portfolios) to find a good tangency guess for domestic...")
+    np.random.seed(42)
+    for i in range(monte_carlo_count):
+        weights = np.random.random(num_assets)
+        weights /= np.sum(weights)
+        weights_record.append(weights)
+        p_return = np.dot(weights, mean_hist_daily)
+        p_variance = np.dot(weights.T, np.dot(cov_dom, weights))
+        p_std_dev = np.sqrt(p_variance)
+        # use daily risk-free rate for Sharpe on daily returns
+        sharpe_ratio = (p_return - RISK_FREE_DAILY) / p_std_dev if p_std_dev > 0 else 0.0
+        results[0, i] = p_return
+        results[1, i] = p_std_dev
+        results[2, i] = sharpe_ratio
+
+    results_df = pd.DataFrame(results.T, columns=['Return', 'Risk', 'Sharpe'])
+    weights_df = pd.DataFrame(weights_record, columns=assets_domestic)
+    all_portfolios_dom = pd.concat([results_df, weights_df], axis=1)
+
+    # Tangency from Monte Carlo (best Sharpe among random portfolios)
+    max_sharpe_idx = all_portfolios_dom['Sharpe'].idxmax()
+    tangency_weights_dom = all_portfolios_dom.loc[max_sharpe_idx, assets_domestic].values
+
+    # Simple result-like object so existing save/plot code can be reused
+    class SimpleResult:
+        def __init__(self, x):
+            self.x = np.array(x)
+
+    tangency_dom = SimpleResult(tangency_weights_dom)
+
+    # Build smooth efficient frontier by solving min risk subject to target returns
+    eff_dom = efficient_frontier_points(mean_hist_daily, cov_dom, points=100, allow_short=False, max_weight=1.0)
+    # Also compute daily frontier points and save a matplotlib plot using those points
+    opt_risks_dom_daily, targ_rets_dom_daily = efficient_frontier_points_daily(mean_hist_daily, cov_dom, points=100, allow_short=False)
+    plot_frontier_matplotlib(opt_risks_dom_daily, targ_rets_dom_daily, all_portfolios_dom, tangency_dom, returns_domestic_only[assets_domestic], mean_hist_daily, RISK_FREE_DAILY, assets_domestic, 'Efficient Frontier (daily) - Domestic', 'efficient_frontier_domestic.png')
+
+    # Save allocations (saved CSVs use 4 decimal places)
+    tangency_dom_alloc = save_allocations(tangency_dom, assets_domestic, 'tangency_alloc_domestic.csv')
+    # Also compute min-variance (no cap) for reference
+    minvol_dom = min_variance(mean_hist_daily, cov_dom, allow_short=False, max_weight=1.0)
+    minvol_dom_alloc = save_allocations(minvol_dom, assets_domestic, 'minvol_alloc_domestic.csv')
+
     plot_efficient_frontier(eff_dom, tangency_dom, mean_hist_daily, cov_dom, rf,
                             'Efficient Frontier: Domestic Stocks Only', 'efficient_frontier_domestic.html')
 
@@ -361,21 +574,59 @@ if __name__ == '__main__':
     mean_full_daily = returns_full[assets_full].mean()
     cov_full = returns_full[assets_full].cov()
 
-    tangency_full = max_sharpe(mean_full_daily, cov_full, rf, allow_short=False)
-    minvol_full = min_variance(mean_full_daily, cov_full, allow_short=False)
-    eff_full = efficient_frontier_points(mean_full_daily, cov_full, points=100, allow_short=False)
+    # Repeat Monte Carlo + target-return frontier for the full portfolio (include NVDA_INR)
+    num_assets_full = len(assets_full)
+    results = np.zeros((3, monte_carlo_count))
+    weights_record = []
 
-    save_allocations(tangency_full, assets_full, 'tangency_alloc_full.csv')
-    save_allocations(minvol_full, assets_full, 'minvol_alloc_full.csv')
+    print(f"Running Monte Carlo ({monte_carlo_count} portfolios) to find a good tangency guess for full portfolio...")
+    np.random.seed(43)
+    for i in range(monte_carlo_count):
+        weights = np.random.random(num_assets_full)
+        weights /= np.sum(weights)
+        weights_record.append(weights)
+        p_return = np.dot(weights, mean_full_daily)
+        p_variance = np.dot(weights.T, np.dot(cov_full, weights))
+        p_std_dev = np.sqrt(p_variance)
+        sharpe_ratio = (p_return - RISK_FREE_DAILY) / p_std_dev if p_std_dev > 0 else 0.0
+        results[0, i] = p_return
+        results[1, i] = p_std_dev
+        results[2, i] = sharpe_ratio
+
+    results_df = pd.DataFrame(results.T, columns=['Return', 'Risk', 'Sharpe'])
+    weights_df = pd.DataFrame(weights_record, columns=assets_full)
+    all_portfolios_full = pd.concat([results_df, weights_df], axis=1)
+
+    # Tangency from Monte Carlo (best Sharpe among random portfolios)
+    max_sharpe_idx = all_portfolios_full['Sharpe'].idxmax()
+    tangency_weights_full = all_portfolios_full.loc[max_sharpe_idx, assets_full].values
+    tangency_full = SimpleResult(tangency_weights_full)
+
+    eff_full = efficient_frontier_points(mean_full_daily, cov_full, points=100, allow_short=False, max_weight=1.0)
+    opt_risks_full_daily, targ_rets_full_daily = efficient_frontier_points_daily(mean_full_daily, cov_full, points=100, allow_short=False)
+    plot_frontier_matplotlib(opt_risks_full_daily, targ_rets_full_daily, all_portfolios_full, tangency_full, returns_full[assets_full], mean_full_daily, RISK_FREE_DAILY, assets_full, 'Efficient Frontier (daily) - Full', 'efficient_frontier_full.png')
+
+    tangency_full_alloc = save_allocations(tangency_full, assets_full, 'tangency_alloc_full.csv')
+    minvol_full = min_variance(mean_full_daily, cov_full, allow_short=False, max_weight=1.0)
+    minvol_full_alloc = save_allocations(minvol_full, assets_full, 'minvol_alloc_full.csv')
     plot_efficient_frontier(eff_full, tangency_full, mean_full_daily, cov_full, rf,
                             'Efficient Frontier: Domestic + NVDA_INR', 'efficient_frontier_full.html')
 
     print('\nCompleted. Files saved: summary_stats.csv, cov_matrix_full.csv, corr_matrix_full.csv, '
           'prices_adj_close.csv, daily_returns.csv, tangency/minvol allocations, efficient frontier plots, betas_capm.csv')
 
-    print('\nTangency (Domestic) allocations:')
-    print(pd.read_csv('tangency_alloc_domestic.csv', index_col=0))
-    print('\nTangency (Full) allocations:')
-    print(pd.read_csv('tangency_alloc_full.csv', index_col=0))
+    # Print allocations with 4 decimal places for readability
+    print('\nTangency (Domestic) allocations (Allocation in fraction and %):')
+    # Show both fraction and percent with 4 decimal places
+    df_dom_display = tangency_dom_alloc.copy()
+    df_dom_display['Allocation'] = df_dom_display['Allocation'].apply(lambda x: f"{x:.4f}")
+    df_dom_display['Allocation (%)'] = df_dom_display['Allocation (%)'].apply(lambda x: f"{x:.4f}%")
+    print(df_dom_display)
+
+    print('\nTangency (Full) allocations (Allocation in fraction and %):')
+    df_full_display = tangency_full_alloc.copy()
+    df_full_display['Allocation'] = df_full_display['Allocation'].apply(lambda x: f"{x:.4f}")
+    df_full_display['Allocation (%)'] = df_full_display['Allocation (%)'].apply(lambda x: f"{x:.4f}%")
+    print(df_full_display)
     print('\nCAPM results:')
     print(capm_df)
