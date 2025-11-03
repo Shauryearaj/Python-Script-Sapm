@@ -17,8 +17,8 @@ END_DATE = dt.datetime(2025, 3, 31)
 
 # Optimized stock selection with SECTOR DIVERSIFICATION
 # Each stock from a DIFFERENT sector for maximum diversification
-# Power, Pharmaceuticals, NBFC/Finance, Automobile, IT Services
-STOCKS = ['ADANIPOWER.NS', 'SUNPHARMA.NS', 'MUTHOOTFIN.NS', 'TATAMOTORS.NS', 'WIPRO.NS']
+# Mining/Metals, Pharmaceuticals, NBFC/Finance, Telecom, IT Services
+STOCKS = ['VEDL.NS', 'SUNPHARMA.NS', 'MUTHOOTFIN.NS', 'BHARTIARTL.NS', 'WIPRO.NS']
 INDEX = '^NSEI'
 INTL = 'NVDA'
 USDINR = 'INR=X'
