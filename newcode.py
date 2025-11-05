@@ -19,7 +19,8 @@ END_DATE = dt.datetime(2025, 3, 31)
 # Each stock from a DIFFERENT sector for maximum diversification
 # Mining/Metals, Pharmaceuticals, NBFC/Finance, Telecom, IT Services
 STOCKS = ['VEDL.NS', 'SUNPHARMA.NS', 'MUTHOOTFIN.NS', 'BHARTIARTL.NS', 'WIPRO.NS']
-INDEX = '^NSEI'
+INDEX = '^NSEI'  # NIFTY 50 for domestic stocks
+NASDAQ_INDEX = '^NDX'  # NASDAQ-100 for international stocks
 INTL = 'NVDA'
 USDINR = 'INR=X'
 
@@ -45,11 +46,14 @@ def fetch_data(tickers, start, end):
 
 domestic_prices = fetch_data(STOCKS + [INDEX], START_DATE, END_DATE)
 nvda_fx = fetch_data([INTL, USDINR], START_DATE, END_DATE)
+nasdaq_data = fetch_data([NASDAQ_INDEX], START_DATE, END_DATE)
 nvda_in_inr = (nvda_fx[INTL] * nvda_fx[USDINR]).rename('NVDA_INR')
 
 returns_domestic_only = domestic_prices.pct_change().dropna()
 returns_nvda = nvda_in_inr.pct_change().dropna()
+returns_nasdaq = nasdaq_data.pct_change().dropna()
 returns_full = returns_domestic_only.join(returns_nvda, how='inner')
+returns_full = returns_full.join(returns_nasdaq, how='inner')
 returns_domestic_only = returns_domestic_only.loc[returns_full.index]
 
 # -------------------------------
@@ -493,6 +497,84 @@ def compute_betas_and_capm(returns_df, market_ticker, rf_annual):
     df.to_csv('betas_capm.csv', index=False)
     return df
 
+def compute_intl_capm(returns_df, stock_ticker, market_ticker, rf_annual):
+    """Compute CAPM for international stock (NVIDIA) against NASDAQ-100 index.
+    
+    Parameters:
+    - returns_df: DataFrame with returns (must contain stock_ticker and market_ticker)
+    - stock_ticker: ticker symbol for the stock (e.g., 'NVDA_INR')
+    - market_ticker: ticker symbol for the market index (e.g., '^NDX')
+    - rf_annual: annual risk-free rate
+    
+    Returns:
+    - Dictionary with CAPM results
+    """
+    rf_daily = (1 + rf_annual) ** (1 / 252) - 1
+    
+    # Calculate excess returns
+    market_excess = returns_df[market_ticker] - rf_daily
+    stock_excess = returns_df[stock_ticker] - rf_daily
+    
+    # Run OLS regression
+    X = sm.add_constant(market_excess)
+    model = sm.OLS(stock_excess, X).fit()
+    
+    alpha = model.params['const']
+    beta = model.params[market_ticker]
+    market_ann = returns_df[market_ticker].mean() * 252
+    req_return = rf_annual + beta * (market_ann - rf_annual)
+    
+    results = {
+        'Stock': stock_ticker,
+        'Market_Index': market_ticker,
+        'Alpha_Daily': alpha,
+        'Beta': beta,
+        'R2': model.rsquared,
+        't_beta': model.tvalues[market_ticker],
+        'p_value_beta': model.pvalues[market_ticker],
+        'Market_Return_Annual': market_ann,
+        'Required_Return_CAPM_Annual': req_return,
+        'Stock_Mean_Return_Annual': returns_df[stock_ticker].mean() * 252
+    }
+    
+    # Create regression plot
+    fig = go.Figure()
+    fig.add_trace(go.Scatter(
+        x=market_excess, 
+        y=stock_excess, 
+        mode='markers', 
+        name='Data Points',
+        marker=dict(color='blue', size=5, opacity=0.6),
+        hovertemplate='Market Excess: %{x:.4f}<br>Stock Excess: %{y:.4f}<extra></extra>'
+    ))
+    
+    fitted = model.predict(X)
+    fig.add_trace(go.Scatter(
+        x=market_excess, 
+        y=fitted, 
+        mode='lines', 
+        name='Regression Line', 
+        line=dict(color='red', width=2),
+        hovertemplate='Fitted: %{y:.4f}<extra></extra>'
+    ))
+    
+    fig.update_layout(
+        title=f'CAPM Regression: {stock_ticker} vs {market_ticker}<br>' +
+              f'Beta = {beta:.4f}, R² = {model.rsquared:.4f}, Required Return = {req_return*100:.2f}%',
+        xaxis_title=f'{market_ticker} Excess Return (daily)',
+        yaxis_title=f'{stock_ticker} Excess Return (daily)',
+        hovermode='closest',
+        showlegend=True,
+        width=1000,
+        height=600,
+        template='plotly_white'
+    )
+    
+    fig.write_html(f'{stock_ticker}_{market_ticker.replace("^", "")}_capm_regression.html')
+    print(f"Saved CAPM regression plot for {stock_ticker} vs {market_ticker}")
+    
+    return results
+
 # -------------------------------
 # MAIN EXECUTION
 # -------------------------------
@@ -505,6 +587,28 @@ if __name__ == '__main__':
     capm_df = compute_betas_and_capm(returns_full, INDEX, rf)
     capm_expected = dict(zip(capm_df['Stock'], capm_df['Required_Return_CAPM_Annual']))
     mean_capm_annual = pd.Series([capm_expected[s] for s in STOCKS], index=STOCKS)
+    
+    # Compute CAPM for NVIDIA against NASDAQ-100
+    print('\n-- Computing CAPM for NVIDIA vs NASDAQ-100 --')
+    nvda_capm_results = compute_intl_capm(returns_full, 'NVDA_INR', NASDAQ_INDEX, rf)
+    
+    # Display NVIDIA CAPM results
+    print('\nNVIDIA CAPM Analysis Results:')
+    print(f"Stock: {nvda_capm_results['Stock']}")
+    print(f"Market Index: {nvda_capm_results['Market_Index']}")
+    print(f"Beta: {nvda_capm_results['Beta']:.4f}")
+    print(f"Alpha (Daily): {nvda_capm_results['Alpha_Daily']:.6f}")
+    print(f"R-squared: {nvda_capm_results['R2']:.4f}")
+    print(f"t-statistic (Beta): {nvda_capm_results['t_beta']:.4f}")
+    print(f"p-value (Beta): {nvda_capm_results['p_value_beta']:.6f}")
+    print(f"Market Annual Return: {nvda_capm_results['Market_Return_Annual']*100:.2f}%")
+    print(f"Stock Historical Annual Return: {nvda_capm_results['Stock_Mean_Return_Annual']*100:.2f}%")
+    print(f"Required Return (CAPM): {nvda_capm_results['Required_Return_CAPM_Annual']*100:.2f}%")
+    
+    # Save NVIDIA CAPM results to CSV
+    nvda_capm_df = pd.DataFrame([nvda_capm_results])
+    nvda_capm_df.to_csv('nvda_capm_results.csv', index=False)
+    print('\nNVIDIA CAPM results saved to nvda_capm_results.csv')
     
     # Use historical mean returns for optimization (more realistic diversification)
     mean_hist_daily = returns_domestic_only[STOCKS].mean()
